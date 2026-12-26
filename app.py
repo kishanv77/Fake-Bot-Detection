@@ -4,6 +4,7 @@ Run:  streamlit run app.py
 import warnings
 warnings.filterwarnings("ignore")
 from dataclasses import replace
+from pathlib import Path
 
 import networkx as nx
 import numpy as np
@@ -21,6 +22,292 @@ BOT, HUM, ERR = "#e4572e", "#2a9d8f", "#f4a300"
 # ---------------------------------------------------------------- sidebar
 st.sidebar.title("🕸️ Bot Network Lab")
 st.sidebar.caption("REVA University · Research Activity 2\nStructure-only fake account detection")
+# a fresh copy of the project has no real data yet, so it opens in synthetic mode
+HAS_REAL = (Path(__file__).parent / "data" / "models" / "small_batch.csv").exists()
+data_mode = st.sidebar.radio("Data", ["Real data", "Synthetic"], index=0 if HAS_REAL else 1, key="data_mode", horizontal=True)
+
+
+# ================================================================ real data (Cresci-2015)
+MAIN, RUNNER_UP, TEXT = "GAT", "Random Forest", "Content baseline (text only)"
+SELLERS = ["FSF", "INT", "TWT"]
+TESTS = {"New seller: TWT (hardest)": "unseen_TWT", "New seller: INT": "unseen_INT",
+         "New seller: FSF": "unseen_FSF", "Random split (easiest)": "standard"}
+SOURCE_NAMES = {"TFP": "Human (TFP)", "E13": "Human (E13)", "FSF": "Fake (FSF)", "INT": "Fake (INT)", "TWT": "Fake (TWT)"}
+BLUE, MUTED = "#2a78d6", "#9aa3ad"
+GNN_MODELS = ["GraphSAGE", "GAT"]
+
+
+@st.cache_resource(show_spinner=False)
+def real_graph():
+    import joblib
+    from botlab.train import OUT
+    return joblib.load(OUT / "follow_only" / "graph.joblib")[0]
+
+
+@st.cache_resource(show_spinner=False)
+def real_bank(split: str):
+    from botlab.train import OUT, load_bank
+    return load_bank(split, OUT, OUT / "follow_only")
+
+
+@st.cache_data(show_spinner=False)
+def real_results():
+    """Saved test results. GNN rows come from the versions trained without follower links."""
+    from botlab.train import OUT
+    res, clean = pd.read_csv(OUT / "results.csv"), pd.read_csv(OUT / "follow_only" / "results.csv")
+    res = pd.concat([res[~res.Model.isin(GNN_MODELS)], clean], ignore_index=True)
+    sc, sc_clean = pd.read_parquet(OUT / "scores.parquet"), pd.read_parquet(OUT / "follow_only" / "scores.parquet")
+    sc[sc_clean.columns] = sc_clean
+    return res, sc, pd.read_csv(OUT / "small_batch.csv")
+
+
+@st.cache_data(show_spinner=False)
+def real_layout(split: str):
+    """Positions of the test accounts that are linked to at least one other test account."""
+    g, te = real_graph(), np.sort(real_bank(split).te)
+    U = nx.from_numpy_array(g.A[np.ix_(te, te)])
+    U.remove_nodes_from(list(nx.isolates(U)))
+    p = nx.spring_layout(U, seed=1, k=0.12, iterations=60)
+    nodes = np.array(list(U))
+    return te[nodes], np.array([p[i] for i in nodes]), [(p[u], p[v]) for u, v in U.edges()]
+
+
+@st.cache_data(show_spinner=False)
+def real_ablation():
+    return ablation(real_graph())
+
+
+def pct(x, digits=1):
+    return f"{100 * x:.{digits}f}%"
+
+
+def heat(table, title):
+    fig = px.imshow(table * 100, text_auto=".0f", color_continuous_scale=["#f3f7fc", BLUE, "#0d366b"], zmin=0, zmax=100,
+                    aspect="auto", height=400, title=title, labels=dict(color="% caught", x="Unseen seller", y=""))
+    fig.update_traces(xgap=2, ygap=2, hovertemplate="%{y}<br>%{x}: %{z:.1f}% of fakes caught<extra></extra>")
+    fig.update_layout(coloraxis_showscale=False, margin=dict(l=0, r=0, t=40, b=0))
+    return fig
+
+
+def real_page():
+    try:
+        with st.spinner("Loading the real data and trained models…"):
+            g = real_graph()
+            res, saved, small = real_results()
+    except FileNotFoundError:
+        st.title("Fake Account & Bot Network Detection via Graph Structure")
+        st.warning("The real data and trained models are not on this computer yet. Run this once in the project folder "
+                   "(232 MB download, then about 35 minutes of training), or use **Synthetic** in the sidebar.")
+        st.code("python -m botlab.setup_data")
+        return
+
+    label = st.sidebar.selectbox("Test to show", list(TESTS), key="real_test",
+                                 help="New seller: the models never trained on any fake account from that seller.")
+    split = TESTS[label]
+    bank = real_bank(split)
+    te = np.sort(bank.te)
+    r = res[res.Split == split].set_index("Model").reindex(MODEL_ORDER)
+    scores = {m: saved[f"{split}|{m}"].to_numpy() for m in MODEL_ORDER}
+    src = g.source
+    st.sidebar.success(f"{len(g.y):,} labelled accounts · {int(g.y.sum()):,} fake · {int((g.y == 0).sum()):,} human")
+    st.sidebar.caption(f"Train {len(bank.tr):,} / validation {len(bank.va):,} / test {len(te):,}. "
+                       "Thresholds were set on validation accounts only.")
+    st.sidebar.caption("Accounts are shown by number only. Research use only.")
+
+    st.title("Fake Account & Bot Network Detection via Graph Structure")
+    st.caption("Real Twitter accounts from the **Cresci-2015** research dataset, collected up to 2013.")
+    t = st.tabs(["① Overview", "② Network view", "③ Graph features", "④ Model comparison", "⑤ Robustness",
+                 "⑥ Feature ablation", "⑦ Inspect an account", "⑧ Limitations"])
+    unseen = res[res.Split != "standard"].assign(Seller=lambda d: d.Split.str.removeprefix("unseen_"))
+    main_small = small[small.Model == MAIN].set_index("Seller")
+
+    # ------------------------------------------------ 1. overview
+    with t[0]:
+        st.subheader("Can it catch fakes from a seller it has never seen?")
+        st.markdown(f"The fake accounts were bought from three sellers. Each test hides one seller during training, "
+                    f"then checks how many of its accounts **{MAIN}**, the main model, catches.")
+        k = st.columns(4)
+        for col, s in zip(k, SELLERS):
+            row = unseen[(unseen.Seller == s) & (unseen.Model == MAIN)].iloc[0]
+            col.metric(f"{s} fakes caught", pct(row.Recall), f"95% range {pct(row.Recall_low)} to {pct(row.Recall_high)}",
+                       delta_color="off", delta_arrow="off")
+        far = unseen[unseen.Model == MAIN].False_alarm_rate.max()
+        n_h = int((g.y[te] == 0).sum())
+        k[3].metric("Humans wrongly flagged", pct(far), f"of {n_h} held-out humans", delta_color="off", delta_arrow="off")
+        st.info("These scores do not show that the model catches today's bots, or a single fake acting alone. "
+                "See ⑧ Limitations.")
+        st.markdown("**How the main model was chosen.** The rule was fixed before the final checks ran: without any "
+                    f"follower links, {MAIN} had to at least match {RUNNER_UP} on every unseen seller, and again when "
+                    "only 10 of the seller's accounts were present. It did.")
+        st.markdown("**What the models see.** Who each account follows, which accounts share the same targets, account "
+                    "creation dates and tweet times. Only the text-only baseline reads tweets.")
+
+    # ------------------------------------------------ 2. network
+    with t[1]:
+        c1, c2 = st.columns([1, 3])
+        with c1:
+            model = st.selectbox("Detector", MODEL_ORDER, index=MODEL_ORDER.index(MAIN), key="real_model")
+            mode = st.radio("Colour accounts by", ["Ground truth", "Detector verdict", "Detector mistakes"], key="real_mode")
+            st.metric("Fakes caught", pct(r.Recall[model]))
+            st.metric("Humans wrongly flagged", pct(r.False_alarm_rate[model]))
+        with c2:
+            with st.spinner("Drawing the network…"):
+                nodes, xy, links = real_layout(split)
+            flag = scores[model][nodes] >= bank.thr[model]
+            truth = g.y[nodes] == 1
+            if mode == "Detector mistakes":
+                parts = [("Correct", flag == truth, "#c9d1d9", "circle"), ("Missed fake", truth & ~flag, BOT, "diamond"),
+                         ("Human wrongly flagged", ~truth & flag, ERR, "x")]
+            else:
+                shown = truth if mode == "Ground truth" else flag
+                parts = [("Human" if mode == "Ground truth" else "Judged human", ~shown, HUM, "circle"),
+                         ("Fake" if mode == "Ground truth" else "Judged fake", shown, BOT, "diamond")]
+            fig = go.Figure()
+            xs, ys = [], []
+            for a, b in links:
+                xs += [a[0], b[0], None]; ys += [a[1], b[1], None]
+            fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(width=.3, color="rgba(120,120,120,.25)"),
+                                     hoverinfo="skip", showlegend=False))
+            for name, m, colour, symbol in parts:
+                fig.add_trace(go.Scatter(
+                    x=xy[m, 0], y=xy[m, 1], mode="markers", name=f"{name} ({int(m.sum())})", hoverinfo="text",
+                    text=[f"Account {i}<br>truth: {SOURCE_NAMES[src[i]]}<br>score: {scores[model][i]:.2f}" for i in nodes[m]],
+                    marker=dict(size=8, color=colour, symbol=symbol, line=dict(width=.6, color="white"))))
+            fig.update_layout(height=640, margin=dict(l=0, r=0, t=0, b=0), xaxis_visible=False, yaxis_visible=False,
+                              plot_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=1.02))
+            st.plotly_chart(fig, width="stretch")
+            st.caption(f"Test accounts only. A line joins accounts that **follow similar targets**, not accounts that follow "
+                       f"each other. {len(te) - len(nodes)} test accounts have no such link here and are not drawn.")
+
+    # ------------------------------------------------ 3. features
+    with t[2]:
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            grp = st.selectbox("Feature group", list(g.feature_groups), key="real_grp")
+            feat = st.selectbox("Feature", g.feature_groups[grp], key="real_feat")
+            note = {"out_degree": "accounts followed", "growth_rate": "accounts followed per day since creation"}
+            st.markdown(f"**{feat}**: {note.get(feat, FEATURE_HELP[feat])}")
+            d = g.feats.assign(label=np.where(g.y == 1, "fake", "human"), source=pd.Series(src).map(SOURCE_NAMES))
+            st.dataframe(d.groupby("source")[feat].describe()[["count", "25%", "50%", "75%"]].round(3), width="stretch")
+        with c2:
+            cap = d[feat].quantile(.98)                        # a few extreme accounts would flatten the chart
+            fig = px.histogram(d.assign(**{feat: d[feat].clip(upper=cap)}), x=feat, color="label", barmode="overlay",
+                               nbins=40, opacity=.65, histnorm="percent",
+                               color_discrete_map={"fake": BOT, "human": HUM}, height=380)
+            fig.update_layout(yaxis_title="% of that type", legend_title="",
+                              xaxis_title=feat + (" (top 2% grouped at the right edge)" if d[feat].max() > cap else ""))
+            st.plotly_chart(fig, width="stretch")
+            st.caption("Neighbour, community and similarity features use the shared-target network. Follower-based features "
+                       "are left out because one human group's follower file is faulty.")
+
+    # ------------------------------------------------ 4. models
+    with t[3]:
+        st.subheader(f"All detectors on the same test accounts: {label}")
+        order = r.Recall.sort_values().index
+        fig = go.Figure(go.Scatter(
+            x=r.Recall[order] * 100, y=list(order), mode="markers",
+            marker=dict(size=11, color=[BLUE if m == MAIN else MUTED for m in order]),
+            error_x=dict(type="data", symmetric=False, array=(r.Recall_high - r.Recall)[order] * 100,
+                         arrayminus=(r.Recall - r.Recall_low)[order] * 100, thickness=2, width=0, color=MUTED),
+            customdata=np.c_[r.Recall_low[order] * 100, r.Recall_high[order] * 100, r.False_alarm_rate[order] * 100],
+            hovertemplate="%{y}<br>caught %{x:.1f}% (95% range %{customdata[0]:.1f} to %{customdata[1]:.1f}%)"
+                          "<br>humans wrongly flagged %{customdata[2]:.1f}%<extra></extra>"))
+        fig.update_layout(height=380, xaxis=dict(title="Fakes caught (%), with 95% range", range=[-3, 103]),
+                          margin=dict(l=0, r=0, t=10, b=0))
+        st.plotly_chart(fig, width="stretch")
+        st.caption("Catching many fakes means little if many humans are flagged too, so read this with the table.")
+        cols = {"Recall": "Fakes caught", "False_alarm_rate": "Humans wrongly flagged", "Balanced_accuracy": "Balanced accuracy",
+                "Precision": "Precision", "F1": "F1", "PR_AUC": "PR-AUC", "ROC_AUC": "ROC-AUC"}
+        st.dataframe(r[list(cols)].rename(columns=cols).style.format("{:.3f}"), width="stretch")
+        if st.button("▶ Re-score every account now with the saved models", key="real_rescore"):
+            with st.spinner("Scoring 5,301 accounts with 8 models…"):
+                live = bank.score_all(g)
+            gap = max(float(np.abs(live[m] - scores[m]).max()) for m in MODEL_ORDER)
+            same = all(((live[m] >= bank.thr[m]) == (scores[m] >= bank.thr[m])).all() for m in MODEL_ORDER)
+            (st.success if same else st.error)(
+                f"{'Every verdict matches' if same else 'Some verdicts differ from'} the saved results. "
+                f"Largest score difference: {gap:.1e}. Spectral clustering uses its stored scores.")
+
+    # ------------------------------------------------ 5. robustness
+    with t[4]:
+        st.subheader("Does it still work on a new seller, and on a small batch?")
+        piv = lambda d, v="Recall": d.pivot(index="Model", columns="Seller", values=v).reindex(MODEL_ORDER)[SELLERS]
+        c1, c2 = st.columns(2)
+        c1.plotly_chart(heat(piv(unseen), "All of the seller's accounts present"), width="stretch")
+        c2.plotly_chart(heat(piv(small), "Only 10 of the seller's accounts present"), width="stretch")
+        st.caption("Numbers are the % of fakes caught. Right: average of 10 draws, 100 different fakes per seller.")
+        st.markdown("**Humans wrongly flagged (%)**, the other half of the picture")
+        fa = pd.concat({"All present": piv(unseen, "False_alarm_rate"), "Only 10 present": piv(small, "False_alarm_rate")}, axis=1)
+        fa.columns = [f"{a}: {b}" for a, b in fa.columns]
+        st.dataframe((fa * 100).style.format("{:.1f}"), width="stretch")
+        worst = small[small.Model == RUNNER_UP].set_index("Seller").Recall
+        st.markdown(f"With only 10 accounts present, {MAIN} catches at least {pct(main_small.Recall.min(), 0)} for every seller, "
+                    f"while {RUNNER_UP} drops to {pct(worst.min(), 0)} for {worst.idxmin()}.")
+        st.caption("Simulated attacks such as camouflage are in Synthetic mode.")
+
+    # ------------------------------------------------ 6. ablation
+    with t[5]:
+        st.subheader("Which signals matter? (Random Forest, random split)")
+        if st.button("▶ Run the ablation (about 20 s)", key="real_abl") or st.session_state.get("real_abl_done"):
+            with st.spinner("Re-training with feature groups removed…"):
+                abl, imp = real_ablation()
+            st.session_state["real_abl_done"] = True
+            c1, c2 = st.columns(2)
+            with c1:
+                st.dataframe(abl.set_index("Group")[["Only", "Without"]].rename(
+                    columns={"Only": "F1 using only this group", "Without": "F1 without this group"})
+                    .style.format("{:.3f}", na_rep="n/a"), width="stretch")
+                st.caption("The random split is the easiest test, and several groups carry the same signal, so removing "
+                           "one group changes little.")
+            with c2:
+                fig = px.bar(imp.sort_values(), orientation="h", height=450, color_discrete_sequence=[BLUE],
+                             labels={"value": "Random Forest importance", "index": ""})
+                fig.update_layout(showlegend=False)
+                st.plotly_chart(fig, width="stretch")
+
+    # ------------------------------------------------ 7. inspect
+    with t[6]:
+        c1, c2 = st.columns([1, 1])
+        with c1:
+            missed = te[(scores[MAIN][te] >= bank.thr[MAIN]) != (g.y[te] == 1)]
+            pools = {"Fake accounts": te[g.y[te] == 1], "Human accounts": te[g.y[te] == 0], f"{MAIN} mistakes": missed}
+            who = st.selectbox("Show", [k_ for k_, v in pools.items() if len(v)], key="real_who")
+            node = int(st.selectbox("Account number (test accounts)", pools[who].tolist(), key=f"real_node_{split}_{who}"))
+            st.markdown(f"### Account {node}: {SOURCE_NAMES[src[node]]}")
+            v = pd.DataFrame({"score": {m: scores[m][node] for m in MODEL_ORDER},
+                              "threshold": {m: bank.thr[m] for m in MODEL_ORDER}})
+            v["verdict"] = np.where(v.score >= v.threshold, "🤖 fake", "✅ human")
+            st.dataframe(v.style.format({"score": "{:.3f}", "threshold": "{:.3f}"}), width="stretch")
+            st.caption("Scores from different models are on different scales; compare each with its own threshold.")
+        with c2:
+            near = np.flatnonzero(g.A[node])
+            st.metric("Accounts with similar follow lists", len(near),
+                      f"{int(g.y[near].sum())} of them are fake" if len(near) else None, delta_color="off", delta_arrow="off")
+            st.dataframe(pd.DataFrame({"this account": g.feats.loc[node], "human median": g.feats[g.y == 0].median(),
+                                       "fake median": g.feats[g.y == 1].median()}).style.format("{:.3f}"),
+                         height=460, width="stretch")
+
+    # ------------------------------------------------ 8. limitations
+    with t[7]:
+        st.subheader("What these results do not prove")
+        st.table(pd.DataFrame([
+            ["Old data", "Collected up to 2013. Today's bots may behave very differently."],
+            ["Bulk-bought fakes", "Accounts from one seller follow the same targets. A fake acting alone is untested."],
+            ["Unseen sellers are still in the network", "Their accounts are present without labels, so the group pattern is visible."],
+            ["The same two human groups", "Test humans come from the groups used in training. Other people may be flagged more often."],
+            ["Limited sample", "Even 0 false alarms among 390 humans is consistent with a true rate of up to about 1%."],
+            ["One training run", "Each model was trained once per test. The 95% ranges do not include variation between runs."],
+            ["Faulty follower file", "One human group's follower list appears to include accounts it follows, so follower data is not used."],
+        ], columns=["Limitation", "What it means"]).set_index("Limitation"))
+        st.caption("Dataset: S. Cresci, R. Di Pietro, M. Petrocchi, A. Spognardi, M. Tesconi (IIT-CNR), The Fake Project. "
+                   "Released for research purposes only.")
+
+
+if data_mode == "Real data":
+    real_page()
+    st.stop()
+
+# ================================================================ synthetic mode
 st.sidebar.subheader("1 · Build the synthetic network")
 n_g = st.sidebar.slider("Genuine accounts", 200, 800, 450, 50)
 n_b = st.sidebar.slider("Bot accounts", 30, 200, 90, 15)
@@ -106,9 +393,8 @@ with tabs[0]:
     k[1].metric("Best structure-only model", best)
     k[2].metric("Its F1 (test)", f"{met.loc[best, 'F1']:.2f}")
     k[3].metric("Text-only baseline F1", f"{met.loc['Content baseline (text only)', 'F1']:.2f}")
-    st.info("Data note: the demo uses a **synthetic** network with planted bot groups (the proposal's "
-            "'synthetic NetworkX graphs' track). The same pipeline accepts TwiBot-20/22 or Cresci edge lists "
-            "once they are converted to `source,target,timestamp` — see README.")
+    st.info("Data note: this mode uses a **synthetic** network with planted bot groups (the proposal's "
+            "'synthetic NetworkX graphs' track). Choose **Real data** in the sidebar for results on real accounts.")
 
 # ---------------------------------------------------------------- 2. network view
 with tabs[1]:
@@ -483,13 +769,15 @@ with tabs[9]:
          "Shows whether timing adds value over static structure", "Gap 2", "Done"],
         ["Robustness scenarios (camouflage, sparse, sync, timing, LLM text)",
          "Measures how detectors fail when bots adapt", "Gap 3", "Done"],
-        ["Real datasets: TwiBot-20/22, Cresci", "Synthetic results show the method, not real-world accuracy",
+        ["Real dataset: Cresci-2015", "Synthetic results show the method, not real-world accuracy",
+         "Gaps 1-3 (external validity)", "Done"],
+        ["Newer real datasets: TwiBot-20/22", "Cresci-2015 is old and its fakes were bought in bulk",
          "Gaps 1-3 (external validity)", "Planned"],
         ["Adversarial training against camouflage", "Camouflage is the scenario that hurts graph models most",
          "Gap 3", "Planned"],
         ["SybilRank and Fraudar baselines", "Classic structure-only defences; cited but not yet compared",
          "Gap 1", "Planned"],
-        ["PyTorch Geometric for scale", "Dense-matrix GNNs do not scale to TwiBot-22 size",
+        ["PyTorch Geometric for scale", "The sparse GNNs train on the whole graph at once, which will not fit TwiBot-22",
          "Gaps 1-3 (scale)", "Planned"],
         ["Streaming / inductive scoring", "Score new accounts as they appear, without retraining",
          "Gap 2 (temporal)", "Planned"],
@@ -509,13 +797,13 @@ with tabs[9]:
     st.divider()
     st.subheader("Known limitations")
     st.table(pd.DataFrame({
-        "Limitation": ["Synthetic data", "Dense-matrix GNNs", "Ablation with Random Forest only",
+        "Limitation": ["Synthetic data", "Whole-graph GNN training", "Ablation with Random Forest only",
                        "Sybil algorithms cited but not implemented"],
         "What it means": ["Planted bot groups and simulated timestamps; numbers illustrate the method, "
                           "not real-world accuracy",
-                          "GraphSAGE / GAT use full n×n adjacency matrices; fine at demo size, too large for big graphs",
+                          "GraphSAGE / GAT load every link at once; fine up to a few million links, too large beyond that",
                           "Feature-group importance is measured for one model; others may rank signals differently",
                           "SybilGuard, SybilRank, CatchSync, CopyCatch and Fraudar appear only as related work"],
-        "Addressed by": ["Real datasets (TwiBot-20/22, Cresci)", "PyTorch Geometric",
+        "Addressed by": ["Real data mode (Cresci-2015); TwiBot-20/22 planned", "PyTorch Geometric",
                          "Repeat ablation per model; SHAP", "SybilRank and Fraudar baselines"],
     }).set_index("Limitation"))

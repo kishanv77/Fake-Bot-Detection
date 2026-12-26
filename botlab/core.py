@@ -13,11 +13,12 @@ Pipeline (mirrors Figure 1 / Section 5 of the proposal):
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, replace, asdict
+from dataclasses import dataclass, field, replace, asdict
 
 import networkx as nx
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -119,6 +120,11 @@ class GraphData:
     feats: pd.DataFrame
     A: np.ndarray                 # undirected adjacency (dense)
     A_dir: np.ndarray             # directed adjacency (dense), A_dir[u, v] = u follows v
+    # ---- only filled in for real data (see build_real_graph)
+    feature_groups: dict = field(default_factory=lambda: FEATURE_GROUPS)
+    source: np.ndarray | None = None      # which collection each account came from
+    mp_edges: np.ndarray | None = None    # (2, m) undirected links used by the GNNs (default: A)
+    ctx: np.ndarray | None = None         # features of unlabelled outside accounts (GNN context only)
 
 
 def _event_times(rng, k, start, bot, period, noise, scale):
@@ -239,6 +245,23 @@ def build_graph(p: Params) -> GraphData:
 # 2. Feature engineering (Section 6)
 # --------------------------------------------------------------------------------------
 
+def _community_features(U: nx.Graph, seed: int):
+    """Edge density and conductance of each node's Louvain community."""
+    n = U.number_of_nodes()
+    comms = nx.community.louvain_communities(U, seed=seed)
+    dens, cond = np.zeros(n), np.zeros(n)
+    for c in comms:
+        c = set(c)
+        s = len(c)
+        internal = U.subgraph(c).number_of_edges()
+        cut = sum(1 for u in c for v in U[u] if v not in c)
+        d = internal / (s * (s - 1) / 2) if s > 1 else 0.0
+        cd = cut / (2 * internal + cut) if (2 * internal + cut) > 0 else 1.0
+        for u in c:
+            dens[u], cond[u] = d, cd
+    return dens, cond
+
+
 def compute_features(gd: GraphData) -> pd.DataFrame:
     G = gd.G
     n = G.number_of_nodes()
@@ -256,18 +279,7 @@ def compute_features(gd: GraphData) -> pd.DataFrame:
     f["reciprocity"] = [len(set(G.successors(i)) & set(G.predecessors(i))) / max(1, G.out_degree(i))
                         for i in range(n)]
 
-    comms = nx.community.louvain_communities(U, seed=gd.params.seed)
-    dens, cond = np.zeros(n), np.zeros(n)
-    for c in comms:
-        c = set(c)
-        s = len(c)
-        internal = U.subgraph(c).number_of_edges()
-        cut = sum(1 for u in c for v in U[u] if v not in c)
-        d = internal / (s * (s - 1) / 2) if s > 1 else 0.0
-        cd = cut / (2 * internal + cut) if (2 * internal + cut) > 0 else 1.0
-        for u in c:
-            dens[u], cond[u] = d, cd
-    f["community_density"], f["community_conductance"] = dens, cond
+    f["community_density"], f["community_conductance"] = _community_features(U, gd.params.seed)
 
     f["pagerank"] = pd.Series(nx.pagerank(G))
     f["betweenness"] = pd.Series(nx.betweenness_centrality(U, k=min(120, n), seed=gd.params.seed))
@@ -305,13 +317,196 @@ def compute_features(gd: GraphData) -> pd.DataFrame:
     return f[FEATURES].astype(float)
 
 
+# --------------------------------------------------------------------------------------
+# 2b. Real data (Cresci-2015): graph + features
+# --------------------------------------------------------------------------------------
+# Labelled accounts rarely follow each other, so neighbourhood features are computed on a
+# "shared-target" graph: each account is linked to the accounts whose follow lists are most
+# similar to its own. Labels are never used here.
+#
+# Follower-based features (in_degree, follow_ratio, reciprocity, pagerank) and profile counts are
+# deliberately left out. In the E13 human group the follower file appears to have the accounts a
+# user FOLLOWS mixed in (84% of those checked have more mutual links than profile followers), so
+# such features would identify the data collection rather than fake behaviour.
+
+REAL_FEATURE_GROUPS = {
+    "Connectivity": ["out_degree"],
+    "Shared targets": ["shared_target_share", "target_popularity", "max_similarity", "topk_similarity"],
+    "Local structure": ["clustering", "triangles", "avg_neighbor_degree"],
+    "Community": ["community_density", "community_conductance"],
+    "Importance": ["betweenness", "k_core"],
+    "Temporal": FEATURE_GROUPS["Temporal"],
+}
+FEATURE_HELP.update({
+    "shared_target_share": "share of the accounts it follows that another labelled account also follows",
+    "target_popularity": "how many labelled accounts follow the same targets, on average",
+    "max_similarity": "follow-list similarity to its closest match",
+    "topk_similarity": "average follow-list similarity to its 10 closest matches",
+})
+KNN, MIN_SIM = 10, 0.05           # shared-target graph: closest matches kept, minimum similarity
+MIN_CONTEXT_LINKS = 5             # outside accounts must be linked to this many labelled accounts to enter the GNNs
+
+
+def _similarity(M: sp.csr_matrix) -> np.ndarray:
+    """Cosine similarity of follow lists; rarely followed targets count more (TF-IDF)."""
+    n = M.shape[0]
+    df = np.asarray(M.sum(0)).ravel()
+    W = M @ sp.diags(np.log(n / np.maximum(df, 1)))
+    norm = np.sqrt(np.asarray(W.multiply(W).sum(1)).ravel())
+    W = (sp.diags(1.0 / np.maximum(norm, 1e-9)) @ W).astype(np.float32).tocsr()
+    S = (W @ W.T).toarray()
+    np.fill_diagonal(S, 0)
+    return S
+
+
+def build_real_graph(data=None, seed: int = 7) -> GraphData:
+    """Turn the processed Cresci-2015 data into the GraphData used by the rest of the pipeline."""
+    from . import real_data
+    d = data or real_data.load()
+    n, N, e = d.n_labelled, d.n_nodes, d.edges
+    src, dst = e[:, 0], e[:, 1]
+    lab = src < n
+    M = sp.csr_matrix((np.ones(lab.sum()), (src[lab], dst[lab])), shape=(n, N))   # follow lists of labelled accounts
+
+    # ---- shared-target graph
+    S = _similarity(M)
+    near = np.argsort(-S, axis=1, kind="stable")[:, :KNN]
+    top = np.take_along_axis(S, near, 1)
+    A = np.zeros((n, n), np.float32)
+    row, col = np.nonzero(top >= MIN_SIM)
+    A[row, near[row, col]] = 1
+    A = np.maximum(A, A.T)
+    U = nx.from_numpy_array(A)
+
+    f = pd.DataFrame(index=range(n))
+    f["out_degree"] = np.bincount(src, minlength=N)[:n]
+
+    others = np.asarray(M.sum(0)).ravel() - 1                 # other labelled followers of a target
+    k = np.maximum(f.out_degree, 1)
+    f["shared_target_share"] = np.bincount(src[lab], others[dst[lab]] > 0, minlength=n) / k
+    f["target_popularity"] = np.bincount(src[lab], others[dst[lab]], minlength=n) / k
+    f["max_similarity"], f["topk_similarity"] = top[:, 0], top.mean(1)
+
+    f["clustering"] = pd.Series(nx.clustering(U))
+    f["triangles"] = pd.Series(nx.triangles(U))
+    f["avg_neighbor_degree"] = pd.Series(nx.average_neighbor_degree(U))
+    f["community_density"], f["community_conductance"] = _community_features(U, seed)
+    f["betweenness"] = pd.Series(nx.betweenness_centrality(U, k=min(120, n), seed=seed))
+    f["k_core"] = pd.Series(nx.core_number(U))
+
+    # ---- temporal (days); activity = tweets, because follow links have no dates
+    t0 = d.accounts["created_at"].min()
+    creation = (d.accounts["created_at"].to_numpy() - t0) / 86400.0
+    events = [(d.times(i) - t0) / 86400.0 for i in range(n)]
+    last_day = max(ev[-1] for ev in events if len(ev))        # same reference date for everyone
+    f = f.join(_real_temporal(U, creation, events, last_day, f.out_degree))
+
+    # ---- GNN graph: real follow links, plus outside accounts that connect enough labelled ones
+    # (each pair counts once, whichever way the link points)
+    pairs = np.unique(np.sort(e, axis=1), axis=0)
+    keep = np.bincount(pairs.ravel(), minlength=N) >= MIN_CONTEXT_LINKS
+    keep[:n] = True
+    new = np.cumsum(keep) - 1
+    ke = new[pairs[keep[pairs].all(axis=1)]]
+    out_ids = np.flatnonzero(keep)[n:]
+    ctx = np.bincount(dst, minlength=N)[out_ids][:, None]     # how many labelled accounts follow it
+
+    inner = d.internal_edges()
+    G = nx.DiGraph()
+    G.add_nodes_from(range(n))
+    G.add_edges_from(inner.tolist())
+    A_dir = np.zeros((n, n), np.float32)
+    A_dir[inner[:, 0], inner[:, 1]] = 1
+
+    source = d.accounts["group"].to_numpy()
+    fakes = [g for g, label in real_data.GROUPS.items() if label == 1]
+    group = np.array([fakes.index(g) if g in fakes else -1 for g in source])
+    cols = [c for g in REAL_FEATURE_GROUPS.values() for c in g]
+    return GraphData(Params(n_genuine=int((d.y == 0).sum()), n_bots=int(d.y.sum()), seed=seed), G, d.y, group,
+                     np.full(n, -1), creation, events, [" ".join(t) for t in d.texts], f[cols].astype(float),
+                     A, A_dir, feature_groups=REAL_FEATURE_GROUPS, source=source,
+                     mp_edges=np.concatenate([ke, ke[:, ::-1]]).T, ctx=np.log1p(ctx.astype(float)))
+
+
+def _real_temporal(U, creation, events, last_day, follows) -> pd.DataFrame:
+    n = len(creation)
+    weeks = [np.unique(np.floor(ev / 7).astype(int)) for ev in events]
+    sets = [set(w.tolist()) for w in weeks]
+    out = np.zeros((n, 5))
+    bins = np.linspace(-10, 8, 19)                            # log(days): seconds up to years
+    for i in range(n):
+        nb = list(U[i])
+        if nb:
+            out[i, 0] = np.mean(np.exp(-np.abs(creation[nb] - creation[i]) / 14.0))
+            js = [len(sets[i] & sets[j]) / len(sets[i] | sets[j]) for j in nb if sets[i] or sets[j]]
+            out[i, 2] = np.mean(js) if js else 0.0
+        ev = events[i]
+        if len(ev):
+            out[i, 1] = np.unique(np.floor(ev), return_counts=True)[1].max() / len(ev)
+        if len(ev) >= 3:
+            h, _ = np.histogram(np.log(np.clip(np.diff(ev), 1e-4, None)), bins=bins)
+            pr = h[h > 0] / h.sum()
+            out[i, 3] = -(pr * np.log2(pr)).sum()
+    out[:, 4] = follows / np.maximum(last_day - creation, 1.0)
+    return pd.DataFrame(out, columns=TEMPORAL)
+
+
+def leakage_report(gd: GraphData, idx) -> pd.DataFrame:
+    """How well each feature separates accounts ON ITS OWN (AUC: 0.5 = useless, 1 = perfect).
+
+    `Fake_vs_human` close to 1 is suspicious. `Human_vs_human` compares the two separately
+    collected human groups: a high value means the feature reflects how data was collected.
+    Pass training indices only, so the test accounts stay unseen.
+    """
+    y, src, F_ = gd.y[idx], gd.source[idx], gd.feats.iloc[idx]
+    rows = []
+    for c in F_:
+        x = F_[c].to_numpy()
+        auc = roc_auc_score(y, x)
+        sign = 1 if auc >= 0.5 else -1
+        row = dict(Feature=c, Fakes_are="higher" if sign > 0 else "lower", Fake_vs_human=max(auc, 1 - auc))
+        for g in np.unique(src[y == 1]):
+            m = (y == 0) | (src == g)
+            row[g] = roc_auc_score(y[m], sign * x[m])
+        h = y == 0
+        a = roc_auc_score(src[h] == np.unique(src[h])[0], x[h])
+        row["Human_vs_human"] = max(a, 1 - a)
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("Feature").sort_values("Fake_vs_human", ascending=False)
+
+
 def prep(X: pd.DataFrame | np.ndarray) -> np.ndarray:
     return np.log1p(np.clip(np.asarray(X, float), 0, None))
 
 
 # --------------------------------------------------------------------------------------
-# 3. GNNs (dense implementation -> no extra dependencies, fine for demo-size graphs)
+# 3. GNNs (sparse: memory grows with the number of links, not with accounts squared)
 # --------------------------------------------------------------------------------------
+
+class Links:
+    """Undirected links in the sparse form the GNNs need. Messages flow src -> dst."""
+    def __init__(s, dst, src, n):
+        order = np.lexsort((src, dst))
+        dst, src = np.asarray(dst)[order], np.asarray(src)[order]
+        deg = np.bincount(dst, minlength=n)
+        s.n = n
+        s.mean = torch.sparse_csr_tensor(torch.tensor(np.r_[0, np.cumsum(deg)]), torch.tensor(src.astype("int64")),
+                                         torch.tensor((1.0 / deg[dst]).astype("float32")), size=(n, n))
+        loop = np.arange(n)                                    # GAT also attends to the node itself
+        s.dst = torch.tensor(np.r_[dst, loop].astype("int64"))
+        s.src = torch.tensor(np.r_[src, loop].astype("int64"))
+
+
+def _gnn_inputs(gd: "GraphData", X: np.ndarray):
+    """Node features and links for the GNNs. Outside accounts are appended as unlabelled context."""
+    if gd.mp_edges is None:
+        dst, src = np.nonzero(gd.A)
+        return torch.tensor(X, dtype=torch.float32), Links(dst, src, len(X))
+    n, m = len(X), len(gd.ctx)
+    c = (gd.ctx - gd.ctx.mean(0)) / (gd.ctx.std(0) + 1e-9)
+    x = np.block([[X, np.zeros((n, 1 + c.shape[1]))], [np.zeros((m, X.shape[1])), np.ones((m, 1)), c]])
+    return torch.tensor(x, dtype=torch.float32), Links(gd.mp_edges[0], gd.mp_edges[1], n + m)
+
 
 class SAGE(nn.Module):
     """GraphSAGE (mean aggregator):  h' = ReLU(W [h || mean_neighbours(h)])"""
@@ -319,8 +514,8 @@ class SAGE(nn.Module):
         super().__init__()
         s.l1, s.l2, s.out = nn.Linear(2 * d, h), nn.Linear(2 * h, h), nn.Linear(h, 1)
 
-    def forward(s, x, A):
-        An = A / A.sum(1, keepdim=True).clamp(min=1)
+    def forward(s, x, links):
+        An = links.mean
         h = F.relu(s.l1(torch.cat([x, An @ x], 1)))
         h = F.dropout(h, 0.3, s.training)
         h = F.relu(s.l2(torch.cat([h, An @ h], 1)))
@@ -335,14 +530,16 @@ class GATLayer(nn.Module):
         s.a_dst = nn.Parameter(torch.randn(heads, dout) * 0.1)
         s.h, s.d = heads, dout
 
-    def forward(s, x, mask):
-        n = x.shape[0]
+    def forward(s, x, links):
+        n, i, j = links.n, links.dst, links.src
         Wh = s.W(x).view(n, s.h, s.d)
-        e = (Wh * s.a_src).sum(-1)[:, None, :] + (Wh * s.a_dst).sum(-1)[None, :, :]   # n,n,h
-        e = F.leaky_relu(e, 0.2).masked_fill(~mask[:, :, None], float("-inf"))
-        att = F.softmax(e, dim=1)
+        e = F.leaky_relu((Wh * s.a_src).sum(-1)[i] + (Wh * s.a_dst).sum(-1)[j], 0.2)       # links, heads
+        # softmax over the links arriving at each node
+        top = torch.full((n, s.h), float("-inf")).scatter_reduce(0, i[:, None].expand(-1, s.h), e.detach(), "amax")
+        w = torch.exp(e - top[i])
+        att = w / torch.zeros(n, s.h).index_add(0, i, w)[i]
         att = F.dropout(att, 0.2, s.training)
-        return torch.einsum("ijh,jhd->ihd", att, Wh).reshape(n, -1)
+        return torch.zeros(n, s.h, s.d).index_add(0, i, att[:, :, None] * Wh[j]).reshape(n, -1)
 
 
 class GAT(nn.Module):
@@ -351,16 +548,17 @@ class GAT(nn.Module):
         super().__init__()
         s.g1, s.g2, s.out = GATLayer(d, h, heads), GATLayer(h * heads, h, heads), nn.Linear(h * heads, 1)
 
-    def forward(s, x, A):
-        mask = (A + torch.eye(A.shape[0])) > 0
-        h = F.elu(s.g1(x, mask))
+    def forward(s, x, links):
+        h = F.elu(s.g1(x, links))
         h = F.dropout(h, 0.3, s.training)
-        h = F.elu(s.g2(h, mask))
+        h = F.elu(s.g2(h, links))
         return s.out(h).squeeze(-1)
 
 
 def _best_threshold(y, s):
-    qs = np.unique(np.quantile(s, np.linspace(0.5, 0.99, 120)))
+    # search the whole score range: in the real data more than half the accounts are fake
+    grid = np.r_[np.linspace(0, 0.5, 121)[:-1], np.linspace(0.5, 0.99, 120)]
+    qs = np.unique(np.quantile(s, grid))
     best = max(qs, key=lambda t: f1_score(y, s >= t, zero_division=0))
     return float(best)
 
@@ -381,7 +579,7 @@ STRUCT_ONLY["Content baseline (text only)"] = False
 
 class DetectorBank:
     def __init__(self, gd: GraphData, split_seed: int = 0, feature_cols=None, models=None, epochs=200):
-        self.cols = list(feature_cols or FEATURES)
+        self.cols = list(feature_cols or gd.feats.columns)
         self.models_wanted = models or MODEL_ORDER
         self.epochs = epochs
         idx = np.arange(len(gd.y))
@@ -414,7 +612,7 @@ class DetectorBank:
                 self.tfidf.transform([gd.texts[i] for i in tr]), y[tr])
         for name, cls in (("GraphSAGE", SAGE), ("GAT", GAT)):
             if name in want:
-                self.fitted[name] = self._train_gnn(cls, X, gd.A, y)
+                self.fitted[name] = self._train_gnn(cls, gd, X)
 
         # thresholds calibrated on the validation split
         sc = self.score_all(gd)
@@ -422,22 +620,23 @@ class DetectorBank:
             self.thr[m] = _best_threshold(y[va], s[va])
         self.base_scores = sc
 
-    def _train_gnn(self, cls, X, A, y):
+    def _train_gnn(self, cls, gd, X):
+        y = gd.y
+        x, links = _gnn_inputs(gd, X)
         torch.manual_seed(0)
-        model = cls(X.shape[1])
+        model = cls(x.shape[1])
         opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
-        x, At = torch.tensor(X, dtype=torch.float32), torch.tensor(A, dtype=torch.float32)
         yt = torch.tensor(y, dtype=torch.float32)
         pw = torch.tensor((y[self.tr] == 0).sum() / max(1, (y[self.tr] == 1).sum()))
         best, state = -1, None
         for ep in range(self.epochs):
             model.train(); opt.zero_grad()
-            loss = F.binary_cross_entropy_with_logits(model(x, At)[self.tr], yt[self.tr], pos_weight=pw)
+            loss = F.binary_cross_entropy_with_logits(model(x, links)[self.tr], yt[self.tr], pos_weight=pw)
             loss.backward(); opt.step()
             if ep % 5 == 4:
                 model.eval()
                 with torch.no_grad():
-                    s = model(x, At).numpy()
+                    s = model(x, links).numpy()
                 v = average_precision_score(y[self.va], s[self.va])
                 if v > best:
                     best, state = v, {k: t.clone() for k, t in model.state_dict().items()}
@@ -449,22 +648,24 @@ class DetectorBank:
         X = self._X(gd)
         out = {}
         w = set(self.models_wanted)
-        if "lr" in self.fitted: out["Logistic Regression"] = self.fitted["lr"].predict_proba(X)[:, 1]
-        if "rf" in self.fitted: out["Random Forest"] = self.fitted["rf"].predict_proba(X)[:, 1]
-        if "iso" in self.fitted: out["Isolation Forest (unsup.)"] = -self.fitted["iso"].score_samples(X)
+        # only the wanted models run, so timing() measures one model at a time
+        if "lr" in self.fitted and "Logistic Regression" in w: out["Logistic Regression"] = self.fitted["lr"].predict_proba(X)[:, 1]
+        if "rf" in self.fitted and "Random Forest" in w: out["Random Forest"] = self.fitted["rf"].predict_proba(X)[:, 1]
+        if "iso" in self.fitted and "Isolation Forest (unsup.)" in w: out["Isolation Forest (unsup.)"] = -self.fitted["iso"].score_samples(X)
         if "Community outlier (unsup.)" in w:
             c = self.cols
             z = lambda name: X[:, c.index(name)] if name in c else 0.0
             out["Community outlier (unsup.)"] = z("community_density") - z("community_conductance") + z("creation_similarity")
         if "Spectral clustering (unsup.)" in w:
             out["Spectral clustering (unsup.)"] = self._spectral(gd)
-        if "txt" in self.fitted:
+        if "txt" in self.fitted and "Content baseline (text only)" in w:
             out["Content baseline (text only)"] = self.fitted["txt"].predict_proba(self.tfidf.transform(gd.texts))[:, 1]
-        for name in ("GraphSAGE", "GAT"):
-            if name in self.fitted:
-                with torch.no_grad():
-                    out[name] = torch.sigmoid(self.fitted[name](
-                        torch.tensor(X, dtype=torch.float32), torch.tensor(gd.A, dtype=torch.float32))).numpy()
+        gnns = [m for m in ("GraphSAGE", "GAT") if m in self.fitted and m in w]
+        if gnns:
+            x, links = _gnn_inputs(gd, X)
+            for name in gnns:
+                with torch.no_grad():                          # keep labelled accounts only
+                    out[name] = torch.sigmoid(self.fitted[name](x, links)).numpy()[:len(gd.y)]
         return {m: out[m] for m in MODEL_ORDER if m in out}
 
     def _spectral(self, gd):
@@ -572,16 +773,17 @@ def ablation(gd: GraphData, split_seed=0):
         thr = _best_threshold(gd.y[va], s[va])
         return f1_score(gd.y[te], s[te] >= thr, zero_division=0), rf
 
-    full, rf = run(FEATURES)
+    groups, features = gd.feature_groups, list(gd.feats.columns)
+    full, rf = run(features)
     rows = [dict(Group="ALL FEATURES", Only=full, Without=full)]
-    for g, cols in FEATURE_GROUPS.items():
+    for g, cols in groups.items():
         only, _ = run(cols)
-        without, _ = run([c for c in FEATURES if c not in cols])
+        without, _ = run([c for c in features if c not in cols])
         rows.append(dict(Group=g, Only=only, Without=without))
-    rows.append(dict(Group="Structural only (no temporal)", Only=run(STRUCTURAL)[0], Without=np.nan))
+    rows.append(dict(Group="Structural only (no temporal)", Only=run([c for c in features if c not in TEMPORAL])[0], Without=np.nan))
     abl = pd.DataFrame(rows)
     abl["Drop_when_removed"] = full - abl["Without"]
-    imp = pd.Series(rf.feature_importances_, index=FEATURES).sort_values(ascending=False)
+    imp = pd.Series(rf.feature_importances_, index=features).sort_values(ascending=False)
     return abl, imp
 
 
